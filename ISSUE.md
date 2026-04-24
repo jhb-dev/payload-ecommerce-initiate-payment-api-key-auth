@@ -1,95 +1,129 @@
-# `@payloadcms/plugin-ecommerce`: `validateOptions` crashes with `TypeError: Cannot read properties of undefined (reading 'length')` when a sibling variant has no `options`
+# `@payloadcms/plugin-ecommerce`: `initiatePayment` endpoint and Stripe adapter treat non-customer (API key) auth users as customers
 
 ## Description of the issue
 
-The `validateOptions` hook in `@payloadcms/plugin-ecommerce` performs a duplicate-check against every existing variant of the same product. It does this by calling `combo.length` / `combo.every(...)` on each sibling variant's `options` array (source: [`packages/plugin-ecommerce/src/collections/variants/createVariantsCollection/hooks/validateOptions.ts`](https://github.com/payloadcms/payload/blob/main/packages/plugin-ecommerce/src/collections/variants/createVariantsCollection/hooks/validateOptions.ts)):
+The plugin's `initiatePayment` endpoint and the built-in Stripe payment adapter both read `req.user` directly and assume it is a customer doc. When a request authenticates to the CMS with an **API key from a separate auth collection** (e.g. a machine-to-machine `api-keys` collection distinct from the customers collection), `req.user` is set to that API-key doc — which has no `email` field and is not a valid customers-collection reference.
+
+### Symptom 1 — `initiatePayment` endpoint (`endpoints/initiatePayment.ts`)
+
+Source: [`packages/plugin-ecommerce/src/endpoints/initiatePayment.ts`](https://github.com/payloadcms/payload/blob/main/packages/plugin-ecommerce/src/endpoints/initiatePayment.ts)
 
 ```ts
-const existingOptions: (number | string)[][] = []
+const user = req.user
+let customerEmail = user?.email ?? ''
+if (user) {
+  // ...cart handling...
+} else {
+  // Get the email from the data if user is not available
+  if (data?.customerEmail && typeof data.customerEmail === 'string') {
+    customerEmail = data.customerEmail
+  } else {
+    return Response.json({ message: 'A customer email is required to make a purchase.' }, { status: 400 })
+  }
+}
+```
 
-variants.forEach((variant: any) => {
-  existingOptions.push(variant.options)
+- When `req.user` is an API-key doc, `user?.email` is `undefined`, so `customerEmail` stays `''`.
+- `user` is truthy → the `else` branch that reads `data.customerEmail` is skipped.
+- The (empty) `customerEmail` is forwarded to the payment adapter, where it blows up validation.
+
+### Symptom 2 — Stripe adapter (`payments/adapters/stripe/initiatePayment.ts`)
+
+Source: [`packages/plugin-ecommerce/src/payments/adapters/stripe/initiatePayment.ts`](https://github.com/payloadcms/payload/blob/main/packages/plugin-ecommerce/src/payments/adapters/stripe/initiatePayment.ts)
+
+```ts
+if (!customerEmail || typeof customerEmail !== 'string') {
+  throw new Error('A valid customer email is required to make a purchase.')
+}
+
+// ...later, creating the transaction doc:
+const transaction = await payload.create({
+  collection: transactionsSlug,
+  data: {
+    ...(req.user ? { customer: req.user.id } : { customerEmail }),
+    // ...
+  },
+  req,
 })
-
-const exists = existingOptions.some(
-  (combo) => combo.length === values.length && combo.every((val) => values.includes(val)),
-)
 ```
 
-If _any_ sibling variant has `options` that is not an array — e.g. `undefined` or `null` — then `combo.length` throws:
+Two problems, same root cause:
 
+1. The `customerEmail` pre-check throws because the endpoint forwarded an empty string (see symptom 1).
+2. Even if `customerEmail` were non-empty and Stripe succeeded, the transaction write would set `customer: req.user.id` — but `req.user.id` is an **api-keys doc id**, not a valid `customers`-collection id. The `transactions.customer` relationship validation then fails, and `customerEmail` is never set on the transaction either.
+
+### Suggested root-cause fix
+
+Both call sites should treat a non-customer `req.user` (e.g. API-key auth from a different collection) as `undefined` / guest, so the existing guest-checkout path is used. The identity check is simply:
+
+```ts
+const isCustomer = req.user?.collection === customersSlug
+const user = isCustomer ? req.user : undefined
 ```
-TypeError: Cannot read properties of undefined (reading 'length')
-    at validateOptions.js:53:64
-    at Array.some (<anonymous>)
-```
 
-This is easy to hit with:
-
-- Legacy rows from before the `options` field existed
-- Partially migrated / imported variants
-- Variants created via a direct DB write
-- Any raw document where `options` was dropped by a broken migration
-
-Once that state exists in the DB, it becomes impossible to ever create or update a variant for that product through Payload — every create attempt crashes validation.
+Then `user?.email`, `customer: user.id`, and the `else` guest branch all behave correctly.
 
 ## Link to the code that reproduces this issue
 
-https://github.com/jhb-dev/payload-ecommerce-variant-options-undefined
+https://github.com/jhb-dev/payload-ecommerce-initiate-payment-api-key-auth
 
 ## Reproduction Steps
 
 1. Clone the reproduction repository and run the development server.
-2. Hit any API route (e.g. `curl http://localhost:3000/api/users`) — this triggers `onInit` which:
-   - Creates a `variantType` (`Color`) and two `variantOptions` (`Red`, `Blue`).
-   - Creates a product with `variants` enabled.
-   - Creates one valid variant via the Local API (`options: [red]`).
-   - Inserts a _legacy_ variant directly into MongoDB (bypassing Payload) with **no `options` field**.
-   - Then calls `payload.create({ collection: 'variants', ... options: [blue] })` to trigger `validateOptions`.
-3. **Expected**: The create succeeds — the plugin should skip sibling variants whose `options` is not an array and treat them as non-duplicates.
-4. **Actual**: The create throws before the variant is ever written:
+2. On first boot, `onInit` seeds:
+   - an `api-keys` auth doc with a known key `00000000-0000-0000-0000-000000000001`
+   - a published product with `priceInUSD: 1000`
+   - a cart containing that product
+3. Find the seeded cart ID via `GET /api/carts`.
+4. POST to the plugin's Stripe-initiate endpoint, authenticating with the **api-keys** key and passing a `customerEmail` in the body (as a web app would for guest checkout):
 
-```
-[ERROR]: 🔴 variant creation threw while validating options:
-[ERROR]: TypeError: Cannot read properties of undefined (reading 'length')
-    at eval (@payloadcms/plugin-ecommerce/dist/collections/variants/createVariantsCollection/hooks/validateOptions.js:53:64)
-    at Array.some (<anonymous>)
-    at eval (@payloadcms/plugin-ecommerce/dist/.../validateOptions.js:53:44)
-    at async promise (payload/dist/fields/hooks/beforeChange/promise.js:97:38)
-    at async Promise.all (index 2)
-    at async traverseFields (payload/dist/fields/hooks/beforeChange/traverseFields.js:40:5)
-    at async beforeChange (payload/dist/fields/hooks/beforeChange/index.js:15:5)
-    at async createOperation (payload/dist/collections/operations/create.js:137:35)
-```
+   ```bash
+   curl -X POST http://localhost:3000/api/payments/stripe/initiate \
+     -H "Content-Type: application/json" \
+     -H "Authorization: api-keys API-Key 00000000-0000-0000-0000-000000000001" \
+     -d '{"cartID":"<seeded-cart-id>","customerEmail":"guest@example.com"}'
+   ```
+
+5. **Expected**: the endpoint treats a non-customer user as a guest, uses `customerEmail` from the body, initiates payment, and writes a transaction with `customerEmail` (not `customer`).
+6. **Actual**: HTTP 500 `{"message":"Error initiating payment."}`, with the following server log:
+
+   ```
+   [ERROR]: Error initiating payment.
+       err: {
+         "type": "Error",
+         "message": "A valid customer email is required to make a purchase.",
+         "stack":
+             Error: A valid customer email is required to make a purchase.
+                 at Object.eval [as initiatePayment]
+                   (@payloadcms/plugin-ecommerce/dist/payments/adapters/stripe/initiatePayment.js:26:19)
+                 at eval
+                   (@payloadcms/plugin-ecommerce/dist/endpoints/initiatePayment.js:209:57)
+   ```
+
+   The endpoint silently dropped the caller-supplied `customerEmail` because it read `req.user.email` (empty) instead.
 
 ## Suggested Fix
 
-Skip sibling variants whose `options` is not an array instead of unconditionally dereferencing `.length`:
+In both `endpoints/initiatePayment.ts` and `payments/adapters/stripe/initiatePayment.ts`, gate customer-specific reads on the user actually belonging to the customers collection:
 
 ```diff
- variants.forEach((variant: any) => {
--  existingOptions.push(variant.options)
-+  if (Array.isArray(variant.options)) {
-+    existingOptions.push(variant.options)
-+  }
- })
-
- const exists = existingOptions.some(
-   (combo) => combo.length === values.length && combo.every((val) => values.includes(val)),
- )
+- const user = req.user
++ const user = req.user?.collection === customersSlug ? req.user : undefined
 ```
 
-Or, equivalently, guard inside the `some` predicate:
+and in the Stripe adapter transaction write:
 
 ```diff
- const exists = existingOptions.some(
--  (combo) => combo.length === values.length && combo.every((val) => values.includes(val)),
-+  (combo) =>
-+    Array.isArray(combo) &&
-+    combo.length === values.length &&
-+    combo.every((val) => values.includes(val)),
- )
+  data: {
+-   ...(req.user ? { customer: req.user.id } : { customerEmail }),
++   ...(req.user?.collection === customersSlug
++     ? { customer: req.user.id }
++     : { customerEmail }),
+    ...
+  },
 ```
+
+This makes the plugin interoperate with setups that have a separate `api-keys` auth collection alongside customers (a very common backend-for-frontend / web-app-to-CMS pattern).
 
 ## Environment Info
 

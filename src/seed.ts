@@ -1,100 +1,62 @@
 import type { Payload } from 'payload'
-import mongoose from 'mongoose'
 
 const SEED_FLAG = 'repro-seeded'
+const API_KEY = '00000000-0000-0000-0000-000000000001'
 
 export const seed = async (payload: Payload): Promise<void> => {
   // Idempotency: only seed once
-  const existingProducts = await payload.find({
-    collection: 'products',
+  const existing = await payload.find({
+    collection: 'api-keys',
     limit: 1,
   })
-  if (existingProducts.docs.length > 0) {
-    payload.logger.info(`[${SEED_FLAG}] already seeded — attempting duplicate-check to trigger bug`)
-    await triggerBug(payload, existingProducts.docs[0]!.id as string)
+  if (existing.docs.length > 0) {
+    payload.logger.info(`[${SEED_FLAG}] already seeded — skipping`)
     return
   }
 
-  payload.logger.info(`[${SEED_FLAG}] seeding variant types, options, product and legacy variant`)
+  payload.logger.info(`[${SEED_FLAG}] seeding api-keys doc, product, and cart`)
 
-  const colorType = await payload.create({
-    collection: 'variantTypes',
-    data: { name: 'color', label: 'Color' },
+  // 1. Create an api-keys doc (non-customer auth collection).
+  // When a request uses this API key, `req.user` is set to THIS doc — which has no `email`.
+  await payload.create({
+    collection: 'api-keys',
+    data: {
+      label: 'Web app integration key',
+      enableAPIKey: true,
+      apiKey: API_KEY,
+    },
   })
 
-  const [red, blue] = await Promise.all([
-    payload.create({
-      collection: 'variantOptions',
-      data: { label: 'Red', value: 'red', variantType: colorType.id },
-    }),
-    payload.create({
-      collection: 'variantOptions',
-      data: { label: 'Blue', value: 'blue', variantType: colorType.id },
-    }),
-  ])
-
+  // 2. Create a product with a USD price so the cart can resolve a subtotal.
   const product = await payload.create({
     collection: 'products',
     data: {
-      variantTypes: [colorType.id],
-      enableVariants: true,
-    },
+      title: 'Test Product',
+      _status: 'published',
+      enableVariants: false,
+      inventory: 100,
+      priceInUSD: 1000, // 10 USD in cents
+    } as never,
   })
 
-  // Create a legitimate variant — this one is valid and will be compared against
-  // by the duplicate-check logic when the next variant is created.
-  // We also seed a second "legacy" variant that has NO `options` array. In real
-  // databases this can happen when variants were created before the `options`
-  // field existed (partial migration, imported data, etc.).
+  // 3. Create a guest cart with the product.
   await payload.create({
-    collection: 'variants',
+    collection: 'carts',
     data: {
-      product: product.id,
-      options: [red.id],
-    },
+      currency: 'USD',
+      customerEmail: 'guest@example.com',
+      subtotal: 1000,
+      items: [
+        {
+          product: product.id,
+          quantity: 1,
+        },
+      ],
+    } as never,
   })
 
-  // Insert a *legacy* variant directly into MongoDB bypassing Payload validation,
-  // so the `options` field is entirely missing (undefined). This is the state
-  // `validateOptions` fails on.
-  const VariantsModel = (payload.db as any).collections.variants
-  await VariantsModel.collection.insertOne({
-    product:
-      typeof product.id === 'string'
-        ? new mongoose.Types.ObjectId(product.id)
-        : product.id,
-    // NOTE: intentionally no `options` field
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  })
-
-  payload.logger.info(`[${SEED_FLAG}] seeded — now triggering duplicate-check`)
-  await triggerBug(payload, product.id as string)
-}
-
-const triggerBug = async (payload: Payload, productId: string): Promise<void> => {
-  // Find the "blue" option to attempt to create a new variant using it.
-  const blueOpt = await payload.find({
-    collection: 'variantOptions',
-    where: { value: { equals: 'blue' } },
-    limit: 1,
-  })
-  if (blueOpt.docs.length === 0) {
-    payload.logger.warn('No blue option found — skipping trigger')
-    return
-  }
-
-  try {
-    await payload.create({
-      collection: 'variants',
-      data: {
-        product: productId,
-        options: [blueOpt.docs[0]!.id],
-      },
-    })
-    payload.logger.info('🟢 variant created — bug did NOT reproduce')
-  } catch (err: any) {
-    payload.logger.error('🔴 variant creation threw while validating options:')
-    payload.logger.error(err?.stack || err?.message || String(err))
-  }
+  payload.logger.info(
+    `[${SEED_FLAG}] seeded. Reproduce by POSTing to /api/payments/stripe/initiate with` +
+      ` Authorization: api-keys API-Key ${API_KEY}`,
+  )
 }
